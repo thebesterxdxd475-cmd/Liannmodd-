@@ -1,0 +1,740 @@
+using System;
+using System.Collections.Generic;
+using System.Globalization;
+using System.Linq;
+using System.Reflection;
+using System.Text.RegularExpressions;
+using HarmonyLib;
+using Il2CppInterop.Runtime;
+using MelonLoader;
+using UnityEngine;
+
+[assembly: MelonInfo(typeof(MiMenu.Mod), "Liann Mod Menu", "3.1.0", "Liann")]
+[assembly: MelonGame(null, null)]
+
+namespace MiMenu
+{
+    public class Mod : MelonMod
+    {
+        // ---------- Estado ----------
+        bool show, errLogged;
+        bool noclip, prevNoclip, aim, proxAim, esp, espLine, fovOn, luz, prevLuz;
+        bool coinsOn, fixOn, godAuto, scaleOn, prevScale, gravOn, prevGrav, freeze;
+        bool noShadow, prevShadow, farOn, prevFar;
+        float fov = 75f, proxDist = 6f, flySpeed = 6f, gameSpeed = 1f;
+        float pScale = 1f, gravVal = 9.8f, eScale = 1f, lastEScale = 1f, farDist = 60f, resPct = 100f;
+        float fogR, fogG, fogB, fogDens = 0.05f;
+        int fogState, prevFog;
+        string targetName = "Granny", filter = "", clsName = "", mthName = "";
+        string prefKey = "coins", valStr = "999999", status = "";
+
+        Rect win = new Rect(100, 40, 400, 400);
+        float mvX, mvY;
+        bool dragging;
+        Vector2 dragOff;
+        GUI.WindowFunction winFunc;
+        int tab;
+        float cy;
+
+        Transform target;
+        CharacterController cc;
+        float nextFind, nextCoin;
+        bool flyF, flyB, flyU, flyD;
+        Color oldAmbient, oldFogColor; float oldIntensity, oldFogDens, oldFar = 1000f;
+        bool oldFogOn; FogMode oldFogMode; ShadowQuality oldShadow = ShadowQuality.All;
+        Vector3 origScale = Vector3.one, oldGrav = new Vector3(0f, -9.81f, 0f);
+        readonly Vector3[] slots = new Vector3[4];
+        readonly bool[] hasSlot = new bool[4];
+        int baseW, baseH;
+        readonly List<string> found = new List<string>();
+        readonly List<Behaviour> frozen = new List<Behaviour>();
+        readonly List<MethodInfo> godPatched = new List<MethodInfo>();
+
+        static readonly string[] Cand = {
+            "coins","Coins","coin","Coin","money","Money","gold","Gold","cash","Cash",
+            "monedas","Monedas","currency","Currency","points","Points","gems","Gems",
+            "coinCount","CoinCount","totalCoins","TotalCoins","playerCoins","PlayerCoins","Dinero","dinero"
+        };
+        static readonly Regex KeyRx = new Regex("(damage|health|hp|life|lives|die|dead|death|kill|hurt|fall|coin|money|gold|cash|ammo|bullet|spray|trap|speed|walk|run|sprint|crouch|noise|hear|sight|blind|deaf|enemy|granny|slendrina|item|pickup|grab|inventory|key|door|lock)", RegexOptions.IgnoreCase);
+        static readonly Regex GodRx = new Regex("(damage|hurt|fall|die|death|dead|caught)", RegexOptions.IgnoreCase);
+
+        public override void OnInitializeMelon()
+        {
+            winFunc = new Action<int>(Draw);
+            LoggerInstance.Msg("Liann Mod Menu cargado.");
+        }
+
+        // ---------- Interfaz ----------
+        void Line(Vector2 a, Vector2 b, float w, Color c)
+        {
+            Matrix4x4 m = GUI.matrix; Color oc = GUI.color;
+            GUI.color = c;
+            float ang = Mathf.Atan2(b.y - a.y, b.x - a.x) * Mathf.Rad2Deg;
+            float len = Vector2.Distance(a, b);
+            GUIUtility.RotateAroundPivot(ang, a);
+            GUI.DrawTexture(new Rect(a.x, a.y - w * 0.5f, len, w), Texture2D.whiteTexture);
+            GUI.matrix = m; GUI.color = oc;
+        }
+
+        public override void OnGUI()
+        {
+            if (baseW == 0) { baseW = Screen.width; baseH = Screen.height; }
+            float s = Mathf.Max(1f, Screen.height / 540f);
+            Matrix4x4 old = GUI.matrix;
+            GUI.matrix = Matrix4x4.Scale(new Vector3(s, s, 1f));
+
+            if (GUI.Button(new Rect(5, 45, 80, 32), show ? "CERRAR" : "LIANN")) show = !show;
+            if (show) win = GUI.Window(7331, win, winFunc, "LIANN MOD MENU");
+
+            float w = Screen.width / s, h = Screen.height / s;
+            if (noclip)
+            {
+                if (GUI.RepeatButton(new Rect(w - 110, h - 190, 100, 55), "ADELANTE")) flyF = true;
+                if (GUI.RepeatButton(new Rect(w - 110, h - 130, 100, 55), "ATRAS")) flyB = true;
+                if (GUI.RepeatButton(new Rect(w - 220, h - 190, 100, 55), "SUBIR")) flyU = true;
+                if (GUI.RepeatButton(new Rect(w - 220, h - 130, 100, 55), "BAJAR")) flyD = true;
+            }
+
+            Camera cam = Camera.main;
+            if ((esp || espLine) && cam != null && target != null)
+            {
+                Vector3 sp = cam.WorldToScreenPoint(target.position + Vector3.up * 1f);
+                if (sp.z > 0f)
+                {
+                    float dist = Vector3.Distance(cam.transform.position, target.position);
+                    float bh = Mathf.Clamp(500f / Mathf.Max(dist, 1f), 30f, 220f);
+                    float bw = bh * 0.55f;
+                    float x = sp.x / s, y = (Screen.height - sp.y) / s;
+                    if (esp)
+                    {
+                        GUI.Box(new Rect(x - bw / 2f, y - bh / 2f, bw, bh), "");
+                        GUI.Label(new Rect(x - 60f, y - bh / 2f - 22f, 160f, 22f), targetName + " " + dist.ToString("0") + "m");
+                    }
+                    if (espLine) Line(new Vector2(w / 2f, h), new Vector2(x, y), 2f, Color.red);
+                }
+            }
+
+            GUI.matrix = old;
+        }
+
+        Rect Row() { Rect r = new Rect(8, cy, 384, 30); cy += 34; return r; }
+        bool Tg(bool v, string t) { return GUI.Toggle(Row(), v, t); }
+        bool Bt(string t) { return GUI.Button(Row(), t); }
+
+        int BtN(params string[] t)
+        {
+            Rect r = Row();
+            float w = (r.width - 2f * (t.Length - 1)) / t.Length;
+            int hit = -1;
+            for (int i = 0; i < t.Length; i++)
+                if (GUI.Button(new Rect(r.x + i * (w + 2f), r.y, w, r.height), t[i])) hit = i;
+            return hit;
+        }
+
+        float Sl(string t, float v, float a, float b, string f = "0.0")
+        {
+            Rect r = Row();
+            GUI.Label(new Rect(r.x, r.y, 175, r.height), t + ": " + v.ToString(f));
+            return GUI.HorizontalSlider(new Rect(r.x + 180, r.y + 8, 200, 20), v, a, b);
+        }
+
+        string Tf(string label, string v)
+        {
+            Rect r = Row();
+            GUI.Label(new Rect(r.x, r.y, 120, r.height), label);
+            return GUI.TextField(new Rect(r.x + 125, r.y, 255, r.height), v);
+        }
+
+        // Solo GUI (sin GUILayout): GUILayout falla en este juego (Il2Cpp)
+        void Draw(int id)
+        {
+            try
+            {
+                // Flechas para mover la ventana (mantén pulsado)
+                if (GUI.RepeatButton(new Rect(300, 2, 22, 18), "<")) mvX = -1f;
+                if (GUI.RepeatButton(new Rect(324, 2, 22, 18), "^")) mvY = -1f;
+                if (GUI.RepeatButton(new Rect(348, 2, 22, 18), "v")) mvY = 1f;
+                if (GUI.RepeatButton(new Rect(372, 2, 22, 18), ">")) mvX = 1f;
+                DrawInner();
+            }
+            catch (Exception e) { if (!errLogged) { errLogged = true; LoggerInstance.Error(e.ToString()); } }
+        }
+
+        void DrawInner()
+        {
+            string[] names = { "Jugador", "Enemigo", "Mundo", "Aim/ESP", "Visual", "Rendim.", "TP", "Monedas", "Código" };
+            for (int i = 0; i < names.Length; i++)
+            {
+                int row = i < 5 ? 0 : 1, col = i < 5 ? i : i - 5;
+                if (GUI.Button(new Rect(8 + col * 77, 24 + row * 28, 75, 26), tab == i ? "[" + names[i] + "]" : names[i])) tab = i;
+            }
+            cy = 84;
+            Camera cam = Camera.main;
+
+            if (tab == 0)
+            {
+                noclip = Tg(noclip, "Noclip (botones a la derecha)");
+                flySpeed = Sl("Vel. noclip", flySpeed, 1f, 30f);
+                bool g = Tg(godAuto, "God Mode y caída (auto)");
+                if (g != godAuto) { godAuto = g; AutoGod(g); }
+                scaleOn = Tg(scaleOn, "Cambiar tamaño del jugador");
+                pScale = Sl("Tamaño", pScale, 0.3f, 3f);
+                gravOn = Tg(gravOn, "Gravedad personalizada");
+                gravVal = Sl("Gravedad", gravVal, 0.3f, 20f);
+            }
+            else if (tab == 1)
+            {
+                string tn = Tf("Objetivo:", targetName);
+                if (tn != targetName) { targetName = tn; target = null; }
+                bool fz = Tg(freeze, "Congelar enemigo");
+                if (fz != freeze) { freeze = fz; Freeze(fz); }
+                int b = BtN("Desaparecer", "Reaparecer");
+                if (b == 0 && target != null) target.gameObject.SetActive(false);
+                if (b == 1 && target != null) target.gameObject.SetActive(true);
+                eScale = Sl("Tamaño enemigo", eScale, 0.3f, 4f);
+                if (Mathf.Abs(eScale - lastEScale) > 0.001f && target != null) { target.localScale = Vector3.one * eScale; lastEScale = eScale; }
+                int t = BtN("Ir al enemigo", "Traer al enemigo");
+                if (t == 0 && target != null) Teleport(target.position + Vector3.up * 0.2f);
+                if (t == 1 && target != null && cam != null)
+                {
+                    Vector3 f = cam.transform.forward; f.y = 0f;
+                    Vector3 p = cam.transform.position + f.normalized * 2f;
+                    target.position = new Vector3(p.x, target.position.y, p.z);
+                }
+            }
+            else if (tab == 2)
+            {
+                luz = Tg(luz, "Luz total");
+                fovOn = Tg(fovOn, "Cambiar FOV");
+                fov = Sl("FOV", fov, 50f, 130f);
+                float ns = Sl("Vel. juego", gameSpeed, 0.1f, 5f);
+                if (Mathf.Abs(ns - gameSpeed) > 0.001f) { gameSpeed = ns; Time.timeScale = ns; }
+                int p = BtN("0.5x", "1x", "2x", "3x");
+                float[] pv = { 0.5f, 1f, 2f, 3f };
+                if (p >= 0) { gameSpeed = pv[p]; Time.timeScale = gameSpeed; }
+            }
+            else if (tab == 3)
+            {
+                aim = Tg(aim, "Aim (siempre)");
+                proxAim = Tg(proxAim, "Wither Aim (solo cerca)");
+                proxDist = Sl("Distancia", proxDist, 1f, 30f);
+                esp = Tg(esp, "ESP: cuadro, nombre y distancia");
+                espLine = Tg(espLine, "ESP: línea (tracer)");
+            }
+            else if (tab == 4)
+            {
+                int f = BtN(fogState == 0 ? "[Normal]" : "Normal", fogState == 1 ? "[Sin niebla]" : "Sin niebla", fogState == 2 ? "[Custom]" : "Custom");
+                if (f >= 0) fogState = f;
+                fogR = Sl("Rojo", fogR, 0f, 1f, "0.00");
+                fogG = Sl("Verde", fogG, 0f, 1f, "0.00");
+                fogB = Sl("Azul", fogB, 0f, 1f, "0.00");
+                fogDens = Sl("Densidad", fogDens, 0f, 0.3f, "0.000");
+            }
+            else if (tab == 5)
+            {
+                int q = BtN("Calidad -", "Calidad +");
+                if (q == 0) { QualitySettings.SetQualityLevel(Mathf.Max(0, QualitySettings.GetQualityLevel() - 1), true); status = "Calidad " + QualitySettings.GetQualityLevel(); }
+                if (q == 1) { QualitySettings.SetQualityLevel(QualitySettings.GetQualityLevel() + 1, true); status = "Calidad " + QualitySettings.GetQualityLevel(); }
+                noShadow = Tg(noShadow, "Sin sombras");
+                farOn = Tg(farOn, "Distancia de dibujado corta");
+                farDist = Sl("Distancia", farDist, 10f, 300f, "0");
+                resPct = Sl("Resolución %", resPct, 30f, 100f, "0");
+                if (Bt("Aplicar resolución") && baseW > 0)
+                    Screen.SetResolution(Mathf.RoundToInt(baseW * resPct / 100f), Mathf.RoundToInt(baseH * resPct / 100f), true);
+                int fp = BtN("FPS 30", "FPS 60", "FPS 90", "FPS normal");
+                int[] fv = { 30, 60, 90, -1 };
+                if (fp >= 0) { Application.targetFrameRate = fv[fp]; status = "FPS: " + (fv[fp] < 0 ? "normal" : fv[fp].ToString()); }
+                if (Bt("Limpiar memoria ahora")) { Resources.UnloadUnusedAssets(); GC.Collect(); status = "Memoria limpiada."; }
+            }
+            else if (tab == 6)
+            {
+                for (int i = 1; i <= 3; i++)
+                {
+                    int r = BtN("GUARDAR " + i, hasSlot[i] ? "IR " + i + " (" + slots[i].x.ToString("0") + ", " + slots[i].z.ToString("0") + ")" : "IR " + i + " (vacío)");
+                    if (r == 0) SavePos(i);
+                    if (r == 1 && hasSlot[i]) Teleport(slots[i]);
+                }
+                int qk = BtN("QUICK SAVE", hasSlot[0] ? "QUICK LOAD" : "QUICK LOAD (vacío)");
+                if (qk == 0) SavePos(0);
+                if (qk == 1 && hasSlot[0]) Teleport(slots[0]);
+            }
+            else if (tab == 7)
+            {
+                prefKey = Tf("Clave:", prefKey);
+                valStr = Tf("Valor:", valStr);
+                if (Bt("Detectar claves de monedas")) Detect();
+                if (Bt("Guardar valor en la clave")) SaveKey();
+                coinsOn = Tg(coinsOn, "Monedas infinitas (PlayerPrefs)");
+                clsName = Tf("Clase:", clsName);
+                mthName = Tf("Campo:", mthName);
+                fixOn = Tg(fixOn, "Fijar campo en la clase (infinito)");
+            }
+            else
+            {
+                filter = Tf("Buscar:", filter);
+                int a = BtN("Objetos", "Clases", "Volcar claves");
+                if (a == 0) FindObjs();
+                if (a == 1) ListTypes();
+                if (a == 2) DumpKeys();
+                clsName = Tf("Clase:", clsName);
+                if (Bt("Listar miembros de la clase")) ListMethods();
+                mthName = Tf("Método:", mthName);
+                int bq = BtN("BLOQUEAR", "QUITAR bloqueo");
+                if (bq == 0) BlockMethod(true);
+                if (bq == 1) BlockMethod(false);
+            }
+
+            GUI.Label(new Rect(8, 372, 384, 28), status);
+        }
+
+        // ---------- Lógica ----------
+        Transform PlayerRoot()
+        {
+            Camera cam = Camera.main;
+            return cc != null ? cc.transform : (cam != null ? cam.transform : null);
+        }
+
+        void Teleport(Vector3 p)
+        {
+            Transform root = PlayerRoot();
+            if (root == null) { status = "Entra a una partida primero."; return; }
+            bool was = cc != null && cc.enabled;
+            if (cc != null) cc.enabled = false;
+            root.position = p;
+            if (cc != null && !noclip) cc.enabled = was;
+        }
+
+        void SavePos(int i)
+        {
+            Transform root = PlayerRoot();
+            if (root == null) { status = "Entra a una partida primero."; return; }
+            slots[i] = root.position; hasSlot[i] = true;
+            status = "Guardado: " + slots[i].x.ToString("0.0") + ", " + slots[i].y.ToString("0.0") + ", " + slots[i].z.ToString("0.0");
+        }
+
+        void MoveWindow()
+        {
+            float s = Mathf.Max(1f, Screen.height / 540f);
+            if (!show) { dragging = false; mvX = 0f; mvY = 0f; return; }
+            try
+            {
+                Vector2 p; bool down, began;
+                if (Input.touchCount > 0)
+                {
+                    Touch t = Input.GetTouch(0);
+                    p = t.position;
+                    down = t.phase != TouchPhase.Ended && t.phase != TouchPhase.Canceled;
+                    began = t.phase == TouchPhase.Began;
+                }
+                else
+                {
+                    p = Input.mousePosition;
+                    down = Input.GetMouseButton(0);
+                    began = Input.GetMouseButtonDown(0);
+                }
+                Vector2 g = new Vector2(p.x / s, (Screen.height - p.y) / s);
+                if (began && g.x >= win.x && g.x <= win.x + 295f && g.y >= win.y && g.y <= win.y + 22f)
+                {
+                    dragging = true;
+                    dragOff = new Vector2(g.x - win.x, g.y - win.y);
+                }
+                if (!down) dragging = false;
+                if (dragging) { win.x = g.x - dragOff.x; win.y = g.y - dragOff.y; }
+            }
+            catch { }
+
+            win.x += mvX * 260f * Time.deltaTime;
+            win.y += mvY * 260f * Time.deltaTime;
+            mvX = 0f; mvY = 0f;
+            win.x = Mathf.Clamp(win.x, -win.width + 80f, Screen.width / s - 60f);
+            win.y = Mathf.Clamp(win.y, 0f, Screen.height / s - 30f);
+        }
+
+        public override void OnLateUpdate()
+        {
+            Camera cam = Camera.main;
+            MoveWindow();
+
+            if (Time.time >= nextFind)
+            {
+                nextFind = Time.time + 1f;
+                try
+                {
+                    if (cc == null && cam != null) cc = cam.GetComponentInParent<CharacterController>();
+                    if (cc == null) cc = UnityEngine.Object.FindObjectOfType<CharacterController>();
+                    if (target == null && targetName.Length > 0)
+                    {
+                        GameObject go = GameObject.Find(targetName);
+                        if (go != null) target = go.transform;
+                    }
+                }
+                catch (Exception e) { LoggerInstance.Warning(e.Message); }
+            }
+
+            if (fovOn && cam != null) cam.fieldOfView = fov;
+
+            if (cam != null)
+            {
+                if (farOn != prevFar) { if (farOn) oldFar = cam.farClipPlane; else cam.farClipPlane = oldFar; prevFar = farOn; }
+                if (farOn) cam.farClipPlane = farDist;
+            }
+
+            if (luz != prevLuz)
+            {
+                if (luz) { oldAmbient = RenderSettings.ambientLight; oldIntensity = RenderSettings.ambientIntensity; }
+                else { RenderSettings.ambientLight = oldAmbient; RenderSettings.ambientIntensity = oldIntensity; }
+                prevLuz = luz;
+            }
+            if (luz) { RenderSettings.ambientLight = Color.white; RenderSettings.ambientIntensity = 1.6f; }
+
+            if (fogState != prevFog)
+            {
+                if (prevFog == 0)
+                {
+                    oldFogOn = RenderSettings.fog; oldFogColor = RenderSettings.fogColor;
+                    oldFogMode = RenderSettings.fogMode; oldFogDens = RenderSettings.fogDensity;
+                }
+                if (fogState == 0)
+                {
+                    RenderSettings.fog = oldFogOn; RenderSettings.fogColor = oldFogColor;
+                    RenderSettings.fogMode = oldFogMode; RenderSettings.fogDensity = oldFogDens;
+                }
+                prevFog = fogState;
+            }
+            if (fogState == 1) RenderSettings.fog = false;
+            else if (fogState == 2)
+            {
+                RenderSettings.fog = true;
+                RenderSettings.fogMode = FogMode.ExponentialSquared;
+                RenderSettings.fogColor = new Color(fogR, fogG, fogB, 1f);
+                RenderSettings.fogDensity = fogDens;
+            }
+
+            if (noShadow != prevShadow)
+            {
+                if (noShadow) oldShadow = QualitySettings.shadows;
+                QualitySettings.shadows = noShadow ? ShadowQuality.Disable : oldShadow;
+                prevShadow = noShadow;
+            }
+
+            if (gravOn != prevGrav)
+            {
+                if (gravOn) oldGrav = Physics.gravity; else Physics.gravity = oldGrav;
+                prevGrav = gravOn;
+            }
+            if (gravOn) Physics.gravity = new Vector3(0f, -gravVal, 0f);
+
+            Transform proot = cc != null ? cc.transform : null;
+            if (scaleOn != prevScale)
+            {
+                if (proot != null) { if (scaleOn) origScale = proot.localScale; else proot.localScale = origScale; }
+                prevScale = scaleOn;
+            }
+            if (scaleOn && proot != null) proot.localScale = Vector3.one * pScale;
+
+            if (noclip != prevNoclip)
+            {
+                if (cc != null) cc.enabled = !noclip;
+                prevNoclip = noclip;
+            }
+            if (noclip && cam != null)
+            {
+                if (cc != null && cc.enabled) cc.enabled = false;
+                Vector3 d = Vector3.zero;
+                if (flyF) d += cam.transform.forward;
+                if (flyB) d -= cam.transform.forward;
+                if (flyU) d += Vector3.up;
+                if (flyD) d -= Vector3.up;
+                try
+                {
+                    d += cam.transform.right * Input.GetAxis("Horizontal");
+                    d += cam.transform.forward * Input.GetAxis("Vertical");
+                }
+                catch { }
+                Transform root = cc != null ? cc.transform : cam.transform;
+                root.position += d * flySpeed * Time.deltaTime;
+            }
+            flyF = flyB = flyU = flyD = false;
+
+            if (cam != null && target != null)
+            {
+                float dist = Vector3.Distance(cam.transform.position, target.position);
+                if (aim || (proxAim && dist <= proxDist))
+                {
+                    Vector3 dir = (target.position + Vector3.up * 1.2f) - cam.transform.position;
+                    if (dir.sqrMagnitude > 0.0001f) cam.transform.rotation = Quaternion.LookRotation(dir);
+                }
+            }
+
+            if (Time.time >= nextCoin && (coinsOn || fixOn))
+            {
+                nextCoin = Time.time + 0.5f;
+                if (coinsOn) PushCoins();
+                if (fixOn) FixMember(false);
+            }
+        }
+
+        // ---------- God Mode (auto), congelar ----------
+        void AutoGod(bool on)
+        {
+            try
+            {
+                if (!on)
+                {
+                    foreach (MethodInfo m in godPatched) HarmonyInstance.Unpatch(m, HarmonyPatchType.Prefix, HarmonyInstance.Id);
+                    status = "God Mode apagado (" + godPatched.Count + ")";
+                    godPatched.Clear();
+                    return;
+                }
+                Assembly asm = GameAsm();
+                if (asm == null) { status = "No encontré Assembly-CSharp."; godAuto = false; return; }
+                BindingFlags f = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance | BindingFlags.Static | BindingFlags.DeclaredOnly;
+                foreach (Type t in SafeTypes(asm))
+                {
+                    if (t.Name.IndexOf("player", StringComparison.OrdinalIgnoreCase) < 0) continue;
+                    foreach (MethodInfo m in t.GetMethods(f))
+                    {
+                        if (godPatched.Count >= 40) break;
+                        string n = m.Name;
+                        if (m.ReturnType != typeof(void) || m.IsAbstract || m.ContainsGenericParameters) continue;
+                        if (n.StartsWith("get_") || n.StartsWith("set_") || n.StartsWith("add_") || n.StartsWith("remove_")) continue;
+                        if (!GodRx.IsMatch(n)) continue;
+                        HarmonyInstance.Patch(m, prefix: new HarmonyMethod(typeof(Mod).GetMethod(nameof(Skip), BindingFlags.Static | BindingFlags.NonPublic)));
+                        godPatched.Add(m);
+                        LoggerInstance.Msg("GOD bloqueó: " + t.Name + "." + n);
+                    }
+                }
+                status = "God Mode: " + godPatched.Count + " métodos bloqueados";
+            }
+            catch (Exception e) { LoggerInstance.Error(e.ToString()); status = "Error en God Mode."; }
+        }
+
+        void Freeze(bool on)
+        {
+            try
+            {
+                if (on)
+                {
+                    if (target == null) { status = "No hay enemigo (entra a una partida)."; freeze = false; return; }
+                    frozen.Clear();
+                    foreach (Behaviour b in target.GetComponentsInChildren<Behaviour>())
+                        if (b != null && b.enabled) { b.enabled = false; frozen.Add(b); }
+                    status = "Enemigo congelado (" + frozen.Count + ")";
+                }
+                else
+                {
+                    foreach (Behaviour b in frozen) if (b != null) b.enabled = true;
+                    frozen.Clear();
+                    status = "Enemigo descongelado.";
+                }
+            }
+            catch (Exception e) { status = "Error: " + e.Message; }
+        }
+
+        // ---------- Monedas ----------
+        int Val()
+        {
+            int v;
+            return int.TryParse(valStr, out v) ? v : 999999;
+        }
+
+        void Detect()
+        {
+            found.Clear();
+            foreach (string k in Cand)
+            {
+                try
+                {
+                    if (!PlayerPrefs.HasKey(k)) continue;
+                    found.Add(k);
+                    LoggerInstance.Msg("CLAVE: " + k + " int=" + PlayerPrefs.GetInt(k, -1) + " float=" + PlayerPrefs.GetFloat(k, -1f));
+                }
+                catch { }
+            }
+            if (found.Count > 0) { prefKey = found[0]; status = "Claves: " + string.Join(", ", found.ToArray()); }
+            else status = "No hay claves comunes. Usa la pestaña Código.";
+        }
+
+        void SaveKey()
+        {
+            try
+            {
+                PlayerPrefs.SetInt(prefKey, Val());
+                PlayerPrefs.Save();
+                status = "Guardado " + prefKey + " = " + Val() + " (reinicia la escena si no cambia)";
+            }
+            catch (Exception e) { status = "Error: " + e.Message; }
+        }
+
+        void PushCoins()
+        {
+            try
+            {
+                int v = Val();
+                PlayerPrefs.SetInt(prefKey, v);
+                foreach (string k in found) PlayerPrefs.SetInt(k, v);
+            }
+            catch { }
+        }
+
+        void FixMember(bool log)
+        {
+            try
+            {
+                Type t = FindType(clsName);
+                if (t == null || string.IsNullOrEmpty(mthName)) { if (log) status = "Falta clase o campo."; return; }
+                BindingFlags f = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance | BindingFlags.Static;
+                PropertyInfo p = t.GetProperty(mthName, f);
+                FieldInfo fi = p == null ? t.GetField(mthName, f) : null;
+                Type vt = p != null ? p.PropertyType : (fi != null ? fi.FieldType : null);
+                if (vt == null) { if (log) status = "No existe ese campo."; return; }
+                object v = Convert.ChangeType(valStr, vt, CultureInfo.InvariantCulture);
+                MethodInfo setter = p != null ? p.GetSetMethod(true) : null;
+                bool isStatic = p != null ? (setter != null && setter.IsStatic) : fi.IsStatic;
+                int n = 0;
+                if (isStatic)
+                {
+                    if (p != null) p.SetValue(null, v, null); else fi.SetValue(null, v);
+                    n = 1;
+                }
+                else
+                {
+                    foreach (UnityEngine.Object o in UnityEngine.Object.FindObjectsOfType(Il2CppType.From(t)))
+                    {
+                        object w = Activator.CreateInstance(t, new object[] { o.Pointer });
+                        if (p != null) p.SetValue(w, v, null); else fi.SetValue(w, v);
+                        n++;
+                    }
+                }
+                if (log) status = "Campo fijado en " + n + " objeto(s).";
+            }
+            catch (Exception e) { if (log) status = "Error: " + e.Message; fixOn = false; LoggerInstance.Error(e.ToString()); }
+        }
+
+        // ---------- Buscadores ----------
+        void FindObjs()
+        {
+            try
+            {
+                int n = 0;
+                foreach (GameObject go in UnityEngine.Object.FindObjectsOfType<GameObject>())
+                {
+                    if (filter.Length > 0 && go.name.IndexOf(filter, StringComparison.OrdinalIgnoreCase) < 0) continue;
+                    LoggerInstance.Msg("OBJETO: " + go.name + "  pos=" + go.transform.position);
+                    if (++n >= 150) break;
+                }
+                status = "Objetos: " + n + " (mira Latest.log)";
+            }
+            catch (Exception e) { LoggerInstance.Error(e.ToString()); status = "Error al buscar."; }
+        }
+
+        static IEnumerable<Type> SafeTypes(Assembly asm)
+        {
+            try { return asm.GetTypes(); }
+            catch (ReflectionTypeLoadException e) { return e.Types.Where(t => t != null); }
+        }
+
+        Assembly GameAsm()
+        {
+            return AppDomain.CurrentDomain.GetAssemblies().FirstOrDefault(a => a.GetName().Name == "Assembly-CSharp");
+        }
+
+        Type FindType(string name)
+        {
+            Assembly asm = GameAsm();
+            if (asm == null || string.IsNullOrEmpty(name)) return null;
+            return SafeTypes(asm).FirstOrDefault(t => t.Name == name || t.FullName == name);
+        }
+
+        void ListTypes()
+        {
+            try
+            {
+                Assembly asm = GameAsm();
+                if (asm == null) { status = "No encontré Assembly-CSharp."; return; }
+                int n = 0;
+                foreach (Type t in SafeTypes(asm))
+                {
+                    if (filter.Length > 0 && t.Name.IndexOf(filter, StringComparison.OrdinalIgnoreCase) < 0) continue;
+                    LoggerInstance.Msg("CLASE: " + t.FullName);
+                    if (++n >= 300) break;
+                }
+                status = "Clases: " + n + " (mira Latest.log)";
+            }
+            catch (Exception e) { LoggerInstance.Error(e.ToString()); status = "Error al buscar."; }
+        }
+
+        // Escribe en Latest.log las clases y miembros con nombres útiles (vida, daño, monedas, enemigos, items...)
+        void DumpKeys()
+        {
+            try
+            {
+                Assembly asm = GameAsm();
+                if (asm == null) { status = "No encontré Assembly-CSharp."; return; }
+                BindingFlags f = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance | BindingFlags.Static | BindingFlags.DeclaredOnly;
+                int types = 0;
+                foreach (Type t in SafeTypes(asm))
+                {
+                    List<string> hits = new List<string>();
+                    try
+                    {
+                        foreach (MemberInfo m in t.GetMembers(f))
+                        {
+                            string n = m.Name;
+                            if (n.StartsWith("get_") || n.StartsWith("set_") || n.StartsWith("add_") || n.StartsWith("remove_") || n.StartsWith("Native") || n.StartsWith("_") || n == "ToString") continue;
+                            if (KeyRx.IsMatch(n)) hits.Add(n + "(" + m.MemberType.ToString()[0] + ")");
+                        }
+                    }
+                    catch { }
+                    if (hits.Count == 0 && !KeyRx.IsMatch(t.Name)) continue;
+                    types++;
+                    LoggerInstance.Msg("DUMP " + t.FullName + " : " + string.Join(", ", hits.Take(14).ToArray()));
+                }
+                status = "Volcado: " + types + " clases en Latest.log";
+            }
+            catch (Exception e) { LoggerInstance.Error(e.ToString()); status = "Error al volcar."; }
+        }
+
+        void ListMethods()
+        {
+            try
+            {
+                Type t = FindType(clsName);
+                if (t == null) { status = "No existe la clase."; return; }
+                BindingFlags f = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance | BindingFlags.Static | BindingFlags.DeclaredOnly;
+                foreach (MemberInfo m in t.GetMembers(f))
+                {
+                    if (m.Name.StartsWith("get_") || m.Name.StartsWith("set_") || m.Name.StartsWith("NativeMethodInfoPtr") || m.Name.StartsWith("NativeFieldInfoPtr")) continue;
+                    LoggerInstance.Msg("MIEMBRO: " + t.Name + "." + m.Name + " (" + m.MemberType + ")");
+                }
+                status = "Miembros listados (mira Latest.log)";
+            }
+            catch (Exception e) { LoggerInstance.Error(e.ToString()); status = "Error al listar."; }
+        }
+
+        // ---------- Bloqueo de métodos ----------
+        static bool Skip() { return false; }
+
+        void BlockMethod(bool block)
+        {
+            try
+            {
+                Type t = FindType(clsName);
+                if (t == null) { status = "No existe la clase."; return; }
+                BindingFlags f = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance | BindingFlags.Static | BindingFlags.DeclaredOnly;
+                int n = 0;
+                foreach (MethodInfo m in t.GetMethods(f))
+                {
+                    if (m.Name != mthName || m.IsAbstract || m.ContainsGenericParameters) continue;
+                    if (block)
+                        HarmonyInstance.Patch(m, prefix: new HarmonyMethod(typeof(Mod).GetMethod(nameof(Skip), BindingFlags.Static | BindingFlags.NonPublic)));
+                    else
+                        HarmonyInstance.Unpatch(m, HarmonyPatchType.Prefix, HarmonyInstance.Id);
+                    n++;
+                }
+                status = (block ? "Bloqueado: " : "Desbloqueado: ") + mthName + " (" + n + ")";
+            }
+            catch (Exception e) { LoggerInstance.Error(e.ToString()); status = "Error al bloquear."; }
+        }
+    }
+}
